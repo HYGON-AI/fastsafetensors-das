@@ -41,14 +41,17 @@ env:
     PIP_TRUSTED_HOST: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
     DEVPI_URL: ${{ vars.DEVPI_URL }}
     # PR runs have no inputs, so fall back to the defaults.
-    TORCH_VERSION: ${{ inputs.torch-version || '2.10.0' }}
+    TORCH_VERSION: ${{ inputs.torch-version || '2.13.0' }}
 
 jobs:
     build-and-test:
         name: Build and Test Python 
         if: (github.event_name != 'pull_request_target' ||
              github.event.label.name == 'run-ci')
-        runs-on: hygon-bw1100-4card
+        strategy:
+            matrix:
+                runner: ['hygon-bw1100-4card', 'hygon-bw1000-4card']
+        runs-on: ${{ matrix.runner }}
         container:
             image: ${{ inputs.image || vars.IMAGE }}
         steps:
@@ -109,12 +112,129 @@ jobs:
               shell: bash
               run: |
                 source /opt/dtk/env.sh
+                mkdir -p "${REPORTS_DIR}"
                 echo ">>>>>>>>>>>>>>>normal test<<<<<<<<<<<<<<<"
-                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch python3 -m pytest tests/unit/ --ignore=tests/unit/threefs -q -rs 
+                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch python3 -m pytest tests/unit/ --ignore=tests/unit/threefs -q -rs --junitxml="${REPORTS_DIR}/junit-normal.xml"
                 echo ">>>>>>>>>>>>>>>gds test<<<<<<<<<<<<<<<"
-                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch FASTSAFETENSORS_TEST_REQUIRE_GDS=1 python3 -m pytest tests/unit/ --ignore=tests/unit/threefs -q -rs 
+                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch FASTSAFETENSORS_TEST_REQUIRE_GDS=1 python3 -m pytest tests/unit/ --ignore=tests/unit/threefs -q -rs --junitxml="${REPORTS_DIR}/junit-gds.xml"
                 echo ">>>>>>>>>>>>>>>multi-gpu test<<<<<<<<<<<<<<<"
-                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch torchrun --nproc_per_node=2 --master_port=29500 -m pytest tests/unit/test_multi.py -q -rs 
+                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch torchrun --nproc_per_node=2 --master_port=29500 -m pytest tests/unit/test_multi.py -q -rs --junitxml="${REPORTS_DIR}/junit-multi-gpu.xml"
                 echo ">>>>>>>>>>>>>>>cpu test<<<<<<<<<<<<<<<"
-                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" python3 -m pytest tests/unit/ --ignore=tests/unit/threefs -q -rs
+                TEST_FASTSAFETENSORS_FRAMEWORK=pytorch CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" python3 -m pytest tests/unit/ --ignore=tests/unit/threefs -q -rs --junitxml="${REPORTS_DIR}/junit-cpu.xml"
+
+            - name: Upload test reports
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: junit-xml-hcu
+                  path: ${{ env.REPORTS_DIR }}/*.xml
+                  if-no-files-found: warn
+
+    report:
+        name: Report
+        needs: [build-and-test]
+        if: always()
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            actions: read
+            checks: write
+            pull-requests: write
+        steps:
+            - name: Download test reports
+              uses: actions/download-artifact@v4
+              with:
+                  pattern: junit-xml-*
+                  path: reports
+            - name: Publish test results
+              uses: EnricoMi/publish-unit-test-result-action@v2
+              with:
+                  files: reports/**/*.xml
+                  comment_title: PR 测试结果
+                  check_name: 单元测试结果
+            - name: Summarize test results in CI
+              if: always()
+              shell: bash
+              run: |
+                  python3 - <<'EOF'
+                  import glob
+                  import os
+                  import sys
+                  import xml.etree.ElementTree as ET
+
+                  files = sorted(glob.glob("reports/**/*.xml", recursive=True))
+                  summary = []
+
+                  def esc(text, limit=200):
+                      text = " ".join(str(text or "").split()).replace("|", "\\|")
+                      return text if len(text) <= limit else text[:limit] + "..."
+
+                  summary.append("## 单元测试结果")
+                  summary.append("")
+
+                  if not files:
+                      summary.append("未找到 JUnit XML 报告。")
+                      print("\n".join(summary))
+                      with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                          f.write("\n".join(summary) + "\n")
+                      sys.exit(0)
+
+                  summary.append("| 报告 | 用例 | 通过 | 失败 | 错误 | 跳过 | 耗时(s) |")
+                  summary.append("|---|---:|---:|---:|---:|---:|---:|")
+                  details = []
+                  total = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+
+                  for path in files:
+                      try:
+                          root = ET.parse(path).getroot()
+                      except ET.ParseError as exc:
+                          summary.append(f"| {esc(os.path.basename(path))} | - | - | - | - | - | 解析失败: {esc(exc)} |")
+                          continue
+
+                      stats = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "time": 0.0}
+                      for suite in root.iter("testsuite"):
+                          for key in ("tests", "failures", "errors", "skipped"):
+                              stats[key] += int(suite.get(key, 0) or 0)
+                          try:
+                              stats["time"] += float(suite.get("time", 0) or 0)
+                          except ValueError:
+                              pass
+                      passed = max(stats["tests"] - stats["failures"] - stats["errors"] - stats["skipped"], 0)
+                      for key in total:
+                          total[key] += stats[key]
+                      summary.append(
+                          f"| {esc(os.path.basename(path))} | {stats['tests']} | {passed} | "
+                          f"{stats['failures']} | {stats['errors']} | {stats['skipped']} | {stats['time']:.2f} |"
+                      )
+
+                      for case in root.iter("testcase"):
+                          for child in case:
+                              if child.tag in ("failure", "error"):
+                                  name = f"{case.get('classname', '')}::{case.get('name', '')}".strip(":")
+                                  details.append(
+                                      f"| {esc(os.path.basename(path))} | {esc(name)} | {child.tag} | "
+                                      f"{esc(child.get('message') or child.text)} |"
+                                  )
+
+                  passed_total = max(total["tests"] - total["failures"] - total["errors"] - total["skipped"], 0)
+                  summary.append("")
+                  summary.append(
+                      f"**汇总**: {total['tests']} 用例，{passed_total} 通过，"
+                      f"{total['failures']} 失败，{total['errors']} 错误，{total['skipped']} 跳过"
+                  )
+                  summary.append("")
+                  summary.append("### 失败/错误用例")
+                  summary.append("")
+                  if details:
+                      summary.append("| 报告 | 用例 | 类型 | 信息 |")
+                      summary.append("|---|---|---|---|")
+                      summary.extend(details)
+                  else:
+                      summary.append("全部通过 ✅")
+
+                  output = "\n".join(summary)
+                  print(output)
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write(output + "\n")
+                  EOF
 
